@@ -11,7 +11,7 @@ Four runnable browser examples that match the build shape used by `@csbc-dev/aut
 
 The Vite clients and example server use the local package via `file:../..`, while `wcstack-state/` stays bundler-free and loads the local build through `@csbc-dev/lambda/auto`. All four examples are **remote-first**: they talk to a server-owned `LambdaCore` at `/api/lambda` via the `remote-url` attribute, so AWS credentials never reach the browser. `wcstack-state/` wires it declaratively (`attr.remote-url`); the Vite clients set the same attribute imperatively.
 
-The example server scripts require Node 20.6+ because they use `node --env-file=...`.
+The example server scripts require Node 20.6+ because they use `node --env-file=...`. The React and Vue examples use `@wc-bindable/react` / `@wc-bindable/vue` `^0.14.0`, which declare Node 22 or later.
 
 Before running any example, build the workspace package once so the local package exports and `dist/` are available:
 
