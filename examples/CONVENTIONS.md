@@ -121,9 +121,10 @@ These keep the demos small; production must replace them:
 - **Mock provider** in `server/server.js` — replace with `AwsLambdaProvider`.
 - `/api/lambda` is **unauthenticated** — production must pass
   `createLambdaRemoteHandler` an `authenticate` hook (or front it with app auth).
-- `functionName` / `qualifier` are driven from **browser fields** — production
-  pins them server-side via `setPinPolicy` (and pins `logType`); the browser pin
-  policy is never authoritative.
+- `functionName` / `qualifier` are driven from **browser fields**, which the server
+  has to allow with `setPinPolicy({ allowFunctionNameOverride: true,
+  allowQualifierOverride: true })` (both are closed otherwise) — production pins them
+  server-side; the browser pin policy is never authoritative.
 - A new `LambdaCore` is created **per request** (Core factory) — fine for the
   demo's one-shot calls; not a shared dispatcher.
 
