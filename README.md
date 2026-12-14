@@ -39,7 +39,7 @@ npm install @csbc-dev/lambda
 
 ## Server-side bootstrap
 
-Use `bootstrapLambdaServer()` to create a `LambdaCore` with an `AwsLambdaProvider` attached.
+Use `bootstrapLambdaServer()` to create a `LambdaCore` with an `AwsLambdaProvider` attached. It throws a `LAMBDA_CONFIG_ERROR` unless the policy says which functions may run, so a pin that comes from an unset environment variable stops the server at startup instead of opening every function its IAM role can reach.
 
 ```ts
 import { bootstrapLambdaServer } from "@csbc-dev/lambda/server";
@@ -52,7 +52,7 @@ const core = bootstrapLambdaServer({
 });
 ```
 
-If you need direct control, create the provider yourself and attach it to a `LambdaCore` or `<lambda-invoke>`.
+If you need direct control, create the provider yourself and attach it to a `LambdaCore` or `<lambda-invoke>`. A Core that you pass to `createLambdaRemoteHandler()` also needs its own `setPinPolicy()`; the handler refuses one without a function policy.
 
 ```ts
 import { AwsLambdaProvider, LambdaCore } from "@csbc-dev/lambda/server";
@@ -83,14 +83,63 @@ const createCore = () => bootstrapLambdaServer({
 
 export const handleLambdaRequest = createLambdaRemoteHandler(() => createCore(), {
 	authenticate: (request) => request.headers.get("authorization") === `Bearer ${process.env.LAMBDA_PROXY_TOKEN}`,
+	validatePayload: (payload) => typeof payload === "object" && payload !== null && "name" in payload,
+	onError: (error, request) => console.error(request.url, error.code, error.cause),
 });
 ```
 
 Remote endpoints must be protected by application authentication or by the `authenticate` hook shown above. The handler validates the remote command shape, but it does not choose an authorization policy for your application.
 
+| Option | Meaning |
+|---|---|
+| `authenticate(request)` | Only `true` lets the request in. `false` answers `401`. Returning something else, such as a user object or a `Response`, is treated as a mistake and answers `500` |
+| `validatePayload(payload, request)` | Runs after authentication. Only `true` lets the payload reach the Core; `false` answers `400` |
+| `onError(error, request)` | Receives the failures whose text the browser does not get (see [Error behavior](#error-behavior)), with the original on `error.cause`. Default: `console.error` |
+| `timeoutMs` | The longest one invocation may take. Default: `900000`, the longest a Lambda function may run |
+| `sharedCoreTimeoutMs` | The same for a shared Core. Default: `timeoutMs` if set, otherwise `300000` |
+
+Requests must be `application/json`, which the browser provider always sends. The handler sets no limit on their size; set one in the HTTP layer in front of it.
+
 Pass a Core factory, as shown above, when one endpoint may receive concurrent requests. A single `LambdaCore` instance intentionally aborts its previous invocation when a new one starts, which is useful for one addressable invocation surface but not for unrelated HTTP requests.
 
-If you intentionally pass a shared Core instance, the handler rejects overlapping requests with `409` and aborts a stuck shared invocation after `sharedCoreTimeoutMs` (default: `300000`) so the endpoint can recover.
+If you intentionally pass a shared Core instance, the handler rejects overlapping requests with `409` and aborts a stuck shared invocation after `sharedCoreTimeoutMs` so the endpoint can recover. Each request brings all of its inputs: what it leaves out is empty, not what an earlier request left on the Core.
+
+The handler speaks `Request` and `Response`. Where your framework does not, the adapter has to pass a disconnect on, or `abort()` in the browser leaves the invocation waiting on the server. For `node:http`:
+
+```js
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+createServer((request, response) => {
+	serve(request, response).catch((error) => {
+		console.error(error);
+		if (!response.headersSent) response.writeHead(500);
+		response.end();
+	});
+}).listen(3000);
+
+async function serve(request, response) {
+	const client = new AbortController();
+	response.on("close", () => {
+		if (!response.writableFinished) client.abort();
+	});
+
+	const answer = await handleLambdaRequest(new Request(new URL(request.url, "http://localhost"), {
+		method: request.method,
+		headers: request.headers,
+		body: request.method === "GET" || request.method === "HEAD" ? undefined : request,
+		duplex: "half",
+		signal: client.signal,
+	}));
+
+	response.writeHead(answer.status, Object.fromEntries(answer.headers));
+	await pipeline(Readable.fromWeb(answer.body), response).catch((error) => {
+		// The browser went away; pipeline() has cancelled the body.
+		if (error.code !== "ERR_STREAM_PREMATURE_CLOSE") throw error;
+	});
+}
+```
 
 On the browser side, attach the custom element to that endpoint.
 
@@ -103,7 +152,9 @@ invoke!.payload = { name: "Ada" };
 await invoke?.invoke();
 ```
 
-The browser may still set `functionName` or `qualifier` properties for deployments that explicitly allow it, but the server Core's pin policy is authoritative.
+The server pins the function here, so the browser does not name one. It may still set `functionName` or `qualifier` properties for deployments that explicitly allow it, but the server Core's pin policy is authoritative.
+
+Sending the request clears the previous `result`, so a denial from the server leaves the surface empty except for `error`. Keep a copy if you want to go on showing the old result.
 
 In buffered mode the remote provider exchanges a single JSON request/response.
 
@@ -146,7 +197,7 @@ console.log(core.result);
 
 ## Stream invoke example
 
-The default AWS SDK-backed provider uses Lambda `InvokeWithResponseStream` when `mode` is `"stream"`.
+The default AWS SDK-backed provider uses Lambda `InvokeWithResponseStream` when `mode` is `"stream"`. The stream is read as UTF-8 text.
 
 ```ts
 import { AwsLambdaProvider, LambdaCore } from "@csbc-dev/lambda/server";
@@ -184,19 +235,49 @@ core.setPinPolicy({
 	pinnedFunctionName: "default-function",
 	allowFunctionNameOverride: true,
 	allowedFunctionNames: ["default-function", "tenant-function"],
+	pinnedQualifier: "live",
 	allowQualifierOverride: true,
 	allowedQualifiers: ["live", "canary"],
 	allowLogTypeOverride: true,
 });
 ```
 
+With an override flag the pinned value becomes the default for a request that names none. Keep `pinnedQualifier` next to `allowedQualifiers` for that reason: without a qualifier AWS runs the unpublished `$LATEST` version, so a request that leaves it out is judged as `"$LATEST"` and denied here unless there is a default. An override flag counts only when it is exactly `true`.
+
+What an axis does when the policy does not mention it:
+
+| Axis | Default |
+|---|---|
+| `functionName` | `bootstrapLambdaServer()` and `createLambdaRemoteHandler()` refuse to run. `allowFunctionNameOverride: true` alone allows any name |
+| `qualifier` | Closed. Only the unqualified function may run, which is its `$LATEST` version; naming another version or alias surfaces `LAMBDA_POLICY_DENIED`. `allowQualifierOverride: true` alone allows any |
+| `logType` | Closed. The client's `Tail` is ignored |
+
 When an axis is pinned without its override flag, a client-supplied value for that field is **silently ignored** rather than rejected: `el.functionName = "other"` keeps the pinned name, and `el.logType = "Tail"` keeps the pinned log type. The property and `function-name` / `log-type` attributes still exist so the declarative `wc-bindable` contract is uniform across deployments, but the server pin policy — not the browser — is authoritative. Use `allowedFunctionNames` / `allowedQualifiers` (with the matching override flag) when an out-of-policy value should instead surface a `LAMBDA_POLICY_DENIED` error.
+
+The policy is applied by `invoke()`, every time. Assigning a property or an attribute never reports anything, and a value the policy excludes stays assigned — and refused — until you replace it. The previous function never runs in its place.
 
 ## Cancellation
 
-`abort()` cancels local result delivery for the active invocation and passes an `AbortSignal` to providers. If the underlying provider or transport honors that signal, the in-flight request may be cancelled there too. The package does not promise that an already accepted Lambda execution stops on the AWS side.
+`abort()` cancels local result delivery for the active invocation and passes an `AbortSignal` to providers. If the underlying provider or transport honors that signal, the in-flight request may be cancelled there too. The package does not promise that an already accepted Lambda execution stops on the AWS side. Over the remote transport the server stops waiting as well, if its HTTP adapter passes the disconnect on.
 
-Starting a new invocation also aborts the previous provider signal and prevents late results from overwriting newer state.
+Starting a new invocation also aborts the previous provider signal and prevents late results from overwriting newer state. You may call `invoke()`, `abort()` or `reset()` from an event listener, for example to retry from `lambda-invoke:error`.
+
+## Timeouts and retries
+
+The server ends an invocation after `timeoutMs`; the browser has no timer of its own. That ends the waiting, not the function.
+
+One `invoke()` sends one invocation. The bundled provider turns off the AWS SDK's automatic retries, because the SDK also retries when only the response was lost, and the function would run again. If your functions are idempotent and you want the retries back, pass your own client:
+
+```ts
+import { LambdaClient } from "@aws-sdk/client-lambda";
+
+const provider = new AwsLambdaProvider({
+	policy: { pinnedFunctionName: "my-safe-function" },
+	sdkClient: new LambdaClient({ maxAttempts: 3 }),
+});
+```
+
+After a `LAMBDA_INVOKE_FAILED` or `LAMBDA_PROVIDER_ERROR` the function may or may not have run. Put a key of your own into the payload if running it twice would matter.
 
 ## Deployment: CSP, CORS, and credentials
 
@@ -225,6 +306,12 @@ The example server in [`examples/server/server.js`](https://github.com/csbc-dev/
 
 ## Error behavior
 
-Transport, configuration, policy, and Lambda function failures are exposed through normalized `LambdaError` objects on `error` or `streamError`.
+Transport, configuration, policy, and Lambda function failures are exposed through normalized `LambdaError` objects on `error` or `streamError`. The codes are listed in [SPEC §13](SPEC.md), and they are the same in buffered and stream mode.
 
-When AWS reports a Lambda `FunctionError`, the response payload remains available on `result`, `functionError` is populated, and `error.code` is set to `LAMBDA_FUNCTION_ERROR`.
+The browser gets the `message` only when this package wrote it. The text of any other error stays on the server, because it tends to carry what should not leave it: AWS names the account, the role and the function ARN in its messages. The browser sees a fixed sentence for the code, and `onError` gets the original. To show a text of your own, throw `{ code: "LAMBDA_PROVIDER_ERROR", message: "…" }` from the invoker.
+
+When AWS reports a Lambda `FunctionError`, the response payload remains available on `result`, `functionError` is populated, and `error.code` is set to `LAMBDA_FUNCTION_ERROR`. For an unhandled exception that payload includes the function's stack trace, and it does reach the browser: catch errors inside the function if they are sensitive.
+
+## Placing `<lambda-stream>`
+
+The child looks for its parent when it is connected, so `<lambda-invoke>` has to be defined first. `bootstrapLambda()` and the `auto` entries define them in that order. If you define the elements yourself, keep it; a child defined first reports `LAMBDA_PARENT_REQUIRED` until it is connected again.

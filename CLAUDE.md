@@ -1,11 +1,8 @@
 # CLAUDE.md
 
-This repository (`@csbc-dev/lambda`) is intended to become a re-packaged member of the `csbc-dev/arch` architecture family. The design target is a declarative AWS Lambda invocation component built on top of `wc-bindable-protocol` and shaped by the same CSBC rules used in the neighboring `ai-agent`, `auth0`, and `s3-uploader` packages.
+This repository (`@csbc-dev/lambda`) is a member of the `csbc-dev/arch` architecture family: a declarative AWS Lambda invocation component built on top of `wc-bindable-protocol` and shaped by the same CSBC rules used in the neighboring `ai-agent`, `auth0`, and `s3-uploader` packages.
 
-The implementation is not scaffolded in this repository yet. This document therefore serves two purposes:
-
-1. preserve the architectural intent before code lands, and
-2. define the boundaries that future implementation work should follow.
+This document records the architectural intent and the boundaries that work on the package should follow. The normative contract is [SPEC.md](SPEC.md). Section 4 lists the shapes in the code that look like they could be simplified and must not be.
 
 ---
 
@@ -105,9 +102,9 @@ The enabling pattern is **target injection**: the Core constructor accepts an ar
 
 ### Where Lambda fits
 
-`@csbc-dev/lambda` should be designed as **Case B1**.
+`@csbc-dev/lambda` is **Case B1**.
 
-- The **Core** should live in a privileged runtime and own every invocation decision: function selection, alias / qualifier handling, request shaping, idempotency, timeout policy, retry policy, payload serialization, response normalization, and error taxonomy.
+- The **Core** should live in a privileged runtime and own every invocation decision: function selection, alias / qualifier handling, request shaping, timeout policy, retry policy, payload serialization, response normalization, and error taxonomy.
 - The **Shell** should remain a thin browser-facing command surface: it maps attributes and properties, forwards `invoke()` / `abort()` to the remote Core, and exposes result state locally through wc-bindable-protocol.
 - **AWS credentials must never reach the browser.** Any IAM authorization, SigV4 signing, or provider-specific client setup belongs in the Core or in a provider object owned by the Core.
 
@@ -122,15 +119,13 @@ This package is intentionally **not** Case C. There is no browser-only data plan
 |---|---|---|
 | Runtime boundary | Core (`EventTarget`) | DOM-free code running in Node.js / Deno / Workers |
 | Framework boundary | Shell (`HTMLElement`) | Attribute mapping + `ref` binding |
-| Network boundary | `@wc-bindable/remote` | Proxy `EventTarget` + JSON wire protocol |
+| Network boundary | `LambdaRemoteProvider` ↔ `createLambdaRemoteHandler` | `fetch` with JSON, and NDJSON for streams. This package does not use `@wc-bindable/remote` |
 
 Reference: [csbc-dev/arch](https://github.com/csbc-dev/arch/blob/main/README.md)
 
 ---
 
 ## 3. Target package shape for `@csbc-dev/lambda`
-
-This section describes the intended implementation target for the repository.
 
 ### Package intent
 
@@ -140,19 +135,19 @@ The intended default mode is **remote-first**:
 
 - Browser code talks to an authoritative parent tag, `<lambda-invoke>`
 - Optional specialized output is projected through child tags such as `<lambda-stream>`
-- The Shell proxies through `@wc-bindable/remote`
-- The server-side Core invokes AWS Lambda and emits bindable state transitions
+- The Shell's Core calls a server-owned Core over `fetch`
+- The server-side Core invokes AWS Lambda; the browser-side Core emits the bindable state transitions
 
 ### Intended bindable surface
 
-The package should expose a parent and child contract with a single source of truth in the parent and Core.
+The package exposes a parent and child contract with a single source of truth in the parent and Core.
 
 Parent tag, `<lambda-invoke>`:
 
 | Kind | Names |
 |---|---|
 | properties | `invoking`, `result`, `error`, `duration`, `requestId`, `statusCode`, `functionError`, `executedVersion`, `logResult`, `mode` |
-| inputs | `functionName`, `payload`, `qualifier`, `clientContext`, `logType` |
+| inputs | `functionName`, `payload`, `qualifier`, `clientContext`, `logType`, `mode` |
 | commands | `invoke` (async), `abort`, `reset` |
 
 Child tag, `<lambda-stream>`:
@@ -179,7 +174,7 @@ The child is a projection shell only. Inputs and commands remain parent-owned.
   - Let child Shells such as `<lambda-stream>` attach to the parent and project specialized output only
   - Keep invocation authority, transport choice, and authorization policy out of all Shells
 
-### Suggested source layout
+### Source layout
 
 ```text
 src/
@@ -187,7 +182,7 @@ src/
 |- bootstrapLambda.ts
 |- registerComponents.ts
 |- config.ts
-|- autoTrigger.ts
+|- pinPolicy.ts
 |- types.ts
 |- raiseError.ts
 |- core/
@@ -197,8 +192,12 @@ src/
 |  \- LambdaStream.ts
 |- providers/
 |  \- AwsLambdaProvider.ts
+|- remote/
+|  \- LambdaRemoteProvider.ts
 |- server/
-|  \- index.ts
+|  |- index.ts
+|  |- bootstrapLambdaServer.ts
+|  \- createLambdaRemoteHandler.ts
 \- auto/
    |- auto.js
    \- remoteEnv.js
@@ -209,9 +208,46 @@ src/
 - Keep the Core transport-agnostic. The package should depend on an abstraction such as `ILambdaProvider` rather than hard-coding one AWS client path everywhere.
 - Keep browser code free of AWS credentials and provider secrets.
 - Treat response payload decoding, base64 log decoding, and error normalization as Core concerns.
-- If cancellation cannot abort an in-flight provider call at the transport layer, define `abort()` as cancellation of local result delivery and make that limitation explicit in the README.
+- `abort()` ends the waiting, locally and on the server. It does not stop a function that Lambda has accepted, and the documents must not suggest that it does.
 - Prefer one Core instance per addressable invocation surface, not a global dispatcher.
 
-### Release readiness note
+---
 
-This repository does not yet contain the implementation artifacts that neighboring packages already ship (`package.json`, `src/`, tests, build scripts). Until those exist, release work is limited to scaffolding and documentation. The release skill in `.claude/skills/release/SKILL.md` explicitly checks for those prerequisites and stops if they are absent.
+## 4. Shapes that must not be simplified
+
+Most of these exist because the simpler form was shipped in 0.2.0 and failed; the rest keep those fixes whole. A test fails when one of them is undone.
+
+**Policy and inputs**
+
+- **The Core stores what the caller asked for and judges it at every `invoke()`.** Do not move the check into the setters. A setter that rejects has to keep some older value, and the next `invoke()` then runs that older function.
+- **An omitted qualifier is judged as `"$LATEST"`.** `resolveQualifier` must not return early for `null`: AWS runs the unpublished version for it, so an early return walks around the allowlist.
+- **Override flags are compared with `=== true`,** and `authenticate` / `validatePayload` accept only `true`. Truthiness would turn the string `"false"`, a user object or a `401` `Response` into a yes.
+- **`hasFunctionPolicy()` runs in three places:** `bootstrapLambdaServer()`, handler creation for a shared Core, and every request. A factory's policy is only known per request.
+- **`#pinPolicy` is `null`, not `{}`, on a Core that owns no policy,** and so is the provider's. `{}` closes `qualifier` and `logType`; the browser-side Core has to forward them.
+- **A qualifier that the policy does not mention is denied, not ignored.** `logType` and a pinned axis are ignored, so this looks inconsistent. Ignoring `"live"` would run `$LATEST` in its place.
+- **`toInvokeOptions()` spells out every omitted input.** `core.invoke()` keeps the previous value of an input it is not given, and on a shared Core that value is another caller's.
+
+**State**
+
+- **Every write of surfaced state goes through `#apply(id, steps)`.** Events are dispatched synchronously, so a listener can start a newer operation between any two writes. A plain sequence of `#setXxx()` calls would write the older outcome over the newer one.
+- **`invoke()` captures `mode` and the provider once.** Both can change while the invocation runs. Reading `this.#mode` later left `streaming` stuck at `true`.
+
+**Wire**
+
+- **`LambdaPackageError` marks text that may cross the network.** A new message of ours needs it, or the browser gets the fixed sentence. Never wrap foreign text in it: AWS puts the account ID and ARNs into `message`.
+- **The terminal `result` event leaves out `chunks` and `text` only if chunk events were sent.** With a provider that does not stream, they are the only copy.
+- **`serialize()` stays outside the `try` that guards `enqueue()`.** Inside it, a result that is not JSON passes for a disconnected reader and the stream never ends.
+- **`cancel()` aborts through `runInvocation()`, not by calling `core.abort()`.** A finished stream that is still unread can be cancelled after another request took over the shared Core.
+- **The browser measures `firstByteLatency` itself** and ignores the value in the chunk event, which is the server's.
+
+**AWS**
+
+- **`maxAttempts: 1`.** The SDK's default of 3 retries a lost response, and the function runs again.
+- **One `TextDecoder` per stream, with `{ stream: true }`.** Lambda cuts chunks at arbitrary bytes.
+- **A stream without `InvokeComplete` throws.** It must not end as a short answer.
+
+### Verifying a change
+
+- `npm test` runs everything, including the bundled AWS SDK against a local HTTP server. Nothing reaches AWS, and nothing has been verified against the real service.
+- `dist/` is tracked. Run `npm run build` after a change in `src/`.
+- The code samples in README.md and `examples/` are not covered by any gate. Run them when they change; three README samples did not work in 0.2.0.
