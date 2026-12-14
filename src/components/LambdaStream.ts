@@ -1,5 +1,5 @@
 import { getConfig } from "../config.js";
-import { raiseError } from "../raiseError.js";
+import { LambdaPackageError, toLambdaError } from "../raiseError.js";
 import { LambdaCore } from "../core/LambdaCore.js";
 import type { LambdaError } from "../types.js";
 import type { LambdaInvoke } from "./LambdaInvoke.js";
@@ -72,7 +72,14 @@ export class LambdaStream extends HTMLElementBase {
     }
 
     if (!(candidate instanceof HTMLElement) || !isLambdaInvokeHost(candidate)) {
-      this.#setStreamError(raiseError(this, "lambda-stream:error", new Error("lambda-stream requires a parent lambda-invoke"), "LAMBDA_PARENT_REQUIRED"));
+      // Drop what a former parent projected: an orphan that still says
+      // `streaming: true` would wait for a stream it can no longer see.
+      this.#setStreaming(false);
+      this.#setChunks([]);
+      this.#setText("");
+      this.#setDone(false);
+      this.#setFirstByteLatency(null);
+      this.#setStreamError(toLambdaError(new LambdaPackageError("lambda-stream requires a parent lambda-invoke"), "LAMBDA_PARENT_REQUIRED"));
       return;
     }
 

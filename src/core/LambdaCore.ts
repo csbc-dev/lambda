@@ -1,5 +1,5 @@
-import { toLambdaError } from "../raiseError.js";
-import { clonePinPolicy, resolveFunctionName, resolveLogType, resolveQualifier } from "../pinPolicy.js";
+import { LambdaPackageError, toLambdaError } from "../raiseError.js";
+import { clonePinPolicy, resolveFunctionName, resolveLogType, resolveQualifier, selectFunctionName, selectQualifier } from "../pinPolicy.js";
 import type {
   ILambdaProvider,
   LambdaError,
@@ -37,6 +37,13 @@ const parentProperties = [
   { name: "mode", event: "lambda-invoke:mode-changed" },
 ] as const;
 
+interface ActiveInvocation {
+  controller: AbortController;
+  // The mode the invocation started in. `mode` is an input and may change while the
+  // invocation runs, so nothing after the start may read it again.
+  mode: LambdaMode;
+}
+
 export class LambdaCore extends EventTarget {
   static wcBindable = {
     protocol: "wc-bindable",
@@ -59,12 +66,18 @@ export class LambdaCore extends EventTarget {
 
   #target: EventTarget;
   #provider: ILambdaProvider | null;
-  #pinPolicy: LambdaPinPolicy = {};
+  // `null` until setPinPolicy(): this Core owns no policy. That is the normal state of
+  // the browser-side Core, where the server decides.
+  #pinPolicy: LambdaPinPolicy | null = null;
+  // The security-sensitive inputs hold what the caller asked for, not what the policy
+  // made of it. Every invoke() judges them again, so a value that was refused, or that
+  // a later policy excludes, can never run — and the previous value can never run in
+  // its place.
   #functionName = "";
   #payload: unknown = null;
   #qualifier: string | null = null;
   #clientContext: string | null = null;
-  #logType: "None" | "Tail" = "None";
+  #logType: "None" | "Tail" | undefined = undefined;
   #mode: LambdaMode = "buffered";
   #invoking = false;
   #result: unknown = null;
@@ -89,7 +102,7 @@ export class LambdaCore extends EventTarget {
   #firstByteLatencyCaptured = false;
   #streamError: LambdaError | null = null;
   #activeInvocationId = 0;
-  #activeController: AbortController | null = null;
+  #active: ActiveInvocation | null = null;
 
   constructor(target?: EventTarget, provider?: ILambdaProvider | null) {
     super();
@@ -97,20 +110,23 @@ export class LambdaCore extends EventTarget {
     this.#provider = provider ?? null;
   }
 
-  get functionName(): string { return this.#functionName; }
-  set functionName(value: string) { this.#trySetFunctionName(value); }
+  // The getters of the security-sensitive inputs answer with the value an invocation
+  // would use: a pinned axis reads as its pin whatever was assigned. Assigning never
+  // fails; a value the policy excludes is reported by invoke().
+  get functionName(): string { return selectFunctionName(this.#functionName, this.#pinPolicy ?? {}); }
+  set functionName(value: string) { this.#functionName = value; }
 
   get payload(): unknown { return this.#payload; }
   set payload(value: unknown) { this.#payload = value; }
 
-  get qualifier(): string | null { return this.#qualifier; }
-  set qualifier(value: string | null) { this.#trySetQualifier(value); }
+  get qualifier(): string | null { return selectQualifier(this.#qualifier, this.#pinPolicy ?? {}); }
+  set qualifier(value: string | null) { this.#qualifier = value ?? null; }
 
   get clientContext(): string | null { return this.#clientContext; }
   set clientContext(value: string | null) { this.#clientContext = value; }
 
-  get logType(): "None" | "Tail" { return this.#logType; }
-  set logType(value: "None" | "Tail") { this.#logType = resolveLogType(value, this.#pinPolicy); }
+  get logType(): "None" | "Tail" { return resolveLogType(this.#logType, this.#pinPolicy); }
+  set logType(value: "None" | "Tail") { this.#logType = value; }
 
   get mode(): LambdaMode { return this.#mode; }
   set mode(value: LambdaMode) {
@@ -143,289 +159,277 @@ export class LambdaCore extends EventTarget {
     this.#provider = provider;
   }
 
+  /** Own a policy from now on, or stop owning one (`null`). The next invoke() applies it. */
   setPinPolicy(policy: LambdaPinPolicy | null): void {
-    this.#pinPolicy = clonePinPolicy(policy);
-
-    // Re-resolving the already-set inputs against the new policy can fail (e.g.
-    // the current functionName/qualifier is no longer in the new allowlist). The
-    // Core owns a stable error surface (CSBC), so — like #trySetFunctionName /
-    // #trySetQualifier — we must NOT let a raw policy exception escape to the
-    // caller (LambdaInvoke.setPinPolicy does not try/catch). On failure, surface
-    // a normalized LAMBDA_POLICY_DENIED error and leave the affected input as-is.
-    try {
-      if (this.#functionName || this.#pinPolicy.pinnedFunctionName) {
-        this.#functionName = resolveFunctionName(this.#functionName, this.#pinPolicy);
-      }
-      this.#qualifier = resolveQualifier(this.#qualifier, this.#pinPolicy);
-    } catch (error) {
-      this.#setError(toLambdaError(error, "LAMBDA_POLICY_DENIED"));
-    }
-
-    // resolveLogType never throws; it only clamps a pinned/overridable value.
-    this.#logType = resolveLogType(this.#logType, this.#pinPolicy);
-  }
-
-  #trySetFunctionName(value: string): boolean {
-    try {
-      this.#functionName = resolveFunctionName(value, this.#pinPolicy);
-      return true;
-    } catch (error) {
-      this.#setError(toLambdaError(error, "LAMBDA_POLICY_DENIED"));
-      return false;
-    }
-  }
-
-  #trySetQualifier(value: string | null): boolean {
-    try {
-      this.#qualifier = resolveQualifier(value, this.#pinPolicy);
-      return true;
-    } catch (error) {
-      this.#setError(toLambdaError(error, "LAMBDA_POLICY_DENIED"));
-      return false;
-    }
+    this.#pinPolicy = policy ? clonePinPolicy(policy) : null;
   }
 
   /**
    * Run an invocation. Resolves to the response on success, or `undefined` when
    * no result is surfaced — the reason is reflected on the `error` property:
-   * policy denial (`LAMBDA_POLICY_DENIED`), misconfiguration (`LAMBDA_CONFIG_ERROR`),
-   * transport/Lambda failure (`LAMBDA_INVOKE_FAILED`), or abort (`LAMBDA_ABORTED`).
-   * A call superseded by a newer invoke()/abort()/reset() also resolves
-   * `undefined` and never overwrites the newer invocation's state. Never rejects.
+   * policy denial (`LAMBDA_POLICY_DENIED`), a missing functionName
+   * (`LAMBDA_INPUT_ERROR`), misconfiguration (`LAMBDA_CONFIG_ERROR`),
+   * transport/Lambda failure (`LAMBDA_INVOKE_FAILED` / `LAMBDA_PROVIDER_ERROR`), or
+   * abort (`LAMBDA_ABORTED`). A call superseded by a newer invoke()/abort()/reset()
+   * also resolves `undefined`, whatever its provider returns later, and never
+   * overwrites the newer invocation's state. Never rejects.
    */
   async invoke(
     options: Partial<LambdaInvokeOptions> = {},
     observer?: LambdaStreamObserver,
   ): Promise<LambdaInvokeResponse | undefined> {
-    // A new invoke() always supersedes any in-flight one: abort it and advance
-    // the invocation id so its late result/finally can never win (see #nextInvocation).
-    this.#activeController?.abort();
-    this.#activeController = null;
+    // A new invoke() always supersedes any in-flight one: advance the invocation id
+    // so its late result/finally can never win (see #nextInvocation), and abort it.
+    const superseded = this.#active;
     const invocationId = this.#nextInvocation();
+    this.#active = null;
+    superseded?.controller.abort();
+    if (!this.#isCurrentInvocation(invocationId)) {
+      return undefined;
+    }
+
+    if (options.functionName !== undefined) this.#functionName = options.functionName;
+    if (options.qualifier !== undefined) this.#qualifier = options.qualifier ?? null;
+
+    // The provider is fixed for the whole invocation: setProvider() during the flight
+    // (clearing `remote-url`, for example) applies to the next one.
+    const provider = this.#provider;
 
     // Resolve security-sensitive inputs (functionName/qualifier pinning policy)
     // BEFORE clearing outputs or entering the invoking state. SPEC 13/14: a
     // rejected invocation that never starts must surface only its policy error
     // and must not destroy previously surfaced good results or flip `invoking`
     // on. We still aborted/superseded any prior in-flight call above, because a
-    // new invoke() call always wins regardless of whether its inputs validate.
-    if (options.functionName !== undefined && !this.#trySetFunctionName(options.functionName)) {
-      this.#setInvoking(false);
-      return undefined;
-    }
-    if (options.qualifier !== undefined && !this.#trySetQualifier(options.qualifier ?? null)) {
-      this.#setInvoking(false);
+    // new invoke() call always wins regardless of whether its inputs validate —
+    // so the liveness flags of that prior call have to come down here.
+    let functionName: string;
+    let qualifier: string | null;
+    try {
+      functionName = this.#resolveFunctionName(provider);
+      qualifier = resolveQualifier(this.#qualifier, this.#pinPolicy);
+    } catch (error) {
+      this.#apply(invocationId, [
+        () => this.#setStreaming(false),
+        () => this.#setInvoking(false),
+        () => this.#setError(toLambdaError(error, "LAMBDA_POLICY_DENIED")),
+      ]);
       return undefined;
     }
 
+    if (options.payload !== undefined) this.#payload = options.payload;
+    if (options.clientContext !== undefined) this.#clientContext = options.clientContext ?? null;
+    if (options.logType !== undefined) this.#logType = options.logType;
+    if (options.mode !== undefined) {
+      this.mode = options.mode;
+      if (!this.#isCurrentInvocation(invocationId)) {
+        return undefined;
+      }
+    }
+
+    const mode = this.#mode;
     const controller = new AbortController();
-    this.#activeController = controller;
-    this.#setInvoking(true);
-    this.#clearOutputs();
+    this.#active = { controller, mode };
+    const started = this.#apply(invocationId, [
+      () => this.#setInvoking(true),
+      ...this.#clearOutputSteps(),
+    ]);
+    if (!started) {
+      return undefined;
+    }
 
     const startedAt = now();
 
     try {
-      if (options.payload !== undefined) this.payload = options.payload;
-      if (options.clientContext !== undefined) this.clientContext = options.clientContext ?? null;
-      if (options.logType !== undefined) this.logType = options.logType;
-      if (options.mode !== undefined) this.mode = options.mode;
-
-      if (!this.#provider) {
-        throw new Error("No Lambda provider configured");
-      }
-
-      if (!this.#functionName) {
-        throw new Error("functionName is required before invoke()");
+      if (!provider) {
+        throw new LambdaPackageError("No Lambda provider configured");
       }
 
       const invokeOptions = {
-        functionName: this.#functionName,
+        functionName,
         payload: this.#payload,
-        qualifier: this.#qualifier,
+        qualifier,
         clientContext: this.#clientContext,
-        logType: this.#logType,
-        mode: this.#mode,
+        logType: this.logType,
+        mode,
         signal: controller.signal,
       } satisfies LambdaInvokeOptions;
 
-      const response = this.#mode === "stream" && this.#provider.invokeStream
-        ? await this.#invokeStream(this.#provider, invokeOptions, invocationId, observer)
-        : await this.#provider.invoke(invokeOptions);
-
-      if (!this.#isCurrentInvocation(invocationId) || controller.signal.aborted) {
-        return response;
-      }
-
-      // Defensive normalization: the Core never surfaces `undefined`. Metadata
-      // fields are typed `T | null` and `result` is typed `unknown` (required),
-      // but providers are external (custom/remote) and may omit fields, so we
-      // coerce any missing/undefined value to `null` uniformly. `result`'s `?? null`
-      // is intentionally kept for the same reason as the metadata fields, not a
-      // type mismatch — it guarantees a stable `null` rather than `undefined`.
-      this.#setDuration(now() - startedAt);
-      this.#setStatusCode(response.statusCode ?? null);
-      this.#setFunctionError(response.functionError ?? null);
-      this.#setExecutedVersion(response.executedVersion ?? null);
-      this.#setRequestId(response.requestId ?? null);
-      this.#setLogResult(response.logResult ?? null);
-      this.#setResult(response.result ?? null);
-
-      if (response.functionError) {
-        const normalized = toLambdaError(
-          new Error(`Lambda function returned ${response.functionError}`),
-          "LAMBDA_FUNCTION_ERROR",
-        );
-        this.#setError(normalized);
-        if (this.#mode === "stream") {
-          this.#setStreamError(normalized);
-        }
-      }
-
-      if (this.#mode === "stream" && !this.#provider.invokeStream) {
-        // Buffer-and-replay fallback: the provider has no live streaming path,
-        // so the buffered response is projected as the stream surface after
-        // completion. `response.firstByteLatency` here is the value the
-        // server/provider measured and serialized into the buffered response,
-        // replayed verbatim — it is NOT consumer-/browser-perceived first-byte
-        // latency, since nothing arrived incrementally. The property's meaning
-        // is contract-stable; only its fidelity differs by transport
-        // (SPEC 9.2, ADR 0001 backward-compatible fallback).
-        this.#setStreaming(true);
-        this.#setChunks(response.chunks ?? []);
-        this.#setText(response.text ?? "");
-        this.#setFirstByteLatency(response.firstByteLatency ?? null);
-        // Keep the "first-byte latency captured once" invariant consistent across
-        // paths. No live chunks follow this buffered fallback today, but marking
-        // it captured here means the capture flag is the single source of truth
-        // regardless of which path set the value (defensive consistency).
-        this.#firstByteLatencyCaptured = true;
-        this.#setDone(true);
-        this.#setStreaming(false);
-      }
-
-      return response;
-    } catch (error) {
-      if (!this.#isCurrentInvocation(invocationId) || controller.signal.aborted) {
+      const isLiveStream = mode === "stream" && typeof provider.invokeStream === "function";
+      if (isLiveStream && !this.#apply(invocationId, [() => this.#setStreaming(true)])) {
         return undefined;
       }
 
+      const response = isLiveStream
+        ? await provider.invokeStream!(invokeOptions, {
+          onChunk: (chunk) => {
+            // Fan the chunk out to an external consumer (e.g. the remote handler
+            // forwarding it over the network) while the Core stays the authority
+            // for state. The forward happens only for chunks of the live invocation.
+            if (this.#applyStreamChunk(invocationId, chunk)) {
+              observer?.onChunk(chunk);
+            }
+          },
+        })
+        : await provider.invoke(invokeOptions);
+
+      // Superseded or aborted: a newer invoke()/abort()/reset() has taken over and owns
+      // the surfaced state, the streaming flag included. The bundled SDK provider
+      // resolves a partial response on abort rather than throwing, so this is reachable.
+      if (!this.#isCurrentInvocation(invocationId)) {
+        return undefined;
+      }
+
+      const functionFailure = response.functionError ? toFunctionError(response) : null;
+      const duration = now() - startedAt;
+
+      this.#apply(invocationId, [
+        ...(isLiveStream ? [
+          () => this.#setDone(true),
+          () => this.#setStreaming(false),
+        ] : []),
+        // Defensive normalization: the Core never surfaces `undefined`. Metadata
+        // fields are typed `T | null` and `result` is typed `unknown` (required),
+        // but providers are external (custom/remote) and may omit fields, so we
+        // coerce any missing/undefined value to `null` uniformly. `result`'s `?? null`
+        // is intentionally kept for the same reason as the metadata fields, not a
+        // type mismatch — it guarantees a stable `null` rather than `undefined`.
+        () => this.#setDuration(duration),
+        () => this.#setStatusCode(response.statusCode ?? null),
+        () => this.#setFunctionError(response.functionError ?? null),
+        () => this.#setExecutedVersion(response.executedVersion ?? null),
+        () => this.#setRequestId(response.requestId ?? null),
+        () => this.#setLogResult(response.logResult ?? null),
+        () => this.#setResult(response.result ?? null),
+        ...(mode === "stream" && !isLiveStream ? this.#replaySteps(response) : []),
+        ...(functionFailure ? [
+          () => this.#setError(functionFailure),
+          ...(mode === "stream" ? [() => this.#setStreamError(functionFailure)] : []),
+        ] : []),
+      ]);
+
+      return response;
+    } catch (error) {
       const normalized = toLambdaError(
         error,
-        this.#provider
+        provider
             ? "LAMBDA_INVOKE_FAILED"
             : "LAMBDA_CONFIG_ERROR",
       );
-      this.#setError(normalized);
-      if (this.#mode === "stream") {
-        this.#setStreaming(false);
-        this.#setStreamError(normalized);
-      }
+      this.#apply(invocationId, [
+        () => this.#setStreaming(false),
+        () => this.#setError(normalized),
+        ...(mode === "stream" ? [() => this.#setStreamError(normalized)] : []),
+      ]);
       return undefined;
     } finally {
       if (this.#isCurrentInvocation(invocationId)) {
-        this.#activeController = null;
-        this.#setInvoking(false);
+        this.#active = null;
+        this.#apply(invocationId, [() => this.#setInvoking(false)]);
       }
     }
   }
 
-  async #invokeStream(
-    provider: ILambdaProvider,
-    options: LambdaInvokeOptions,
-    invocationId: number,
-    observer?: LambdaStreamObserver,
-  ): Promise<LambdaInvokeResponse> {
-    this.#setStreaming(true);
+  #resolveFunctionName(provider: ILambdaProvider | null): string {
+    const policy = this.#pinPolicy ?? {};
+    const isDecidedElsewhere = !policy.allowedFunctionNames && (!provider || provider.resolvesFunctionName === true);
 
-    const response = await provider.invokeStream!(options, {
-      onChunk: (chunk) => {
-        if (!this.#isCurrentInvocation(invocationId) || options.signal?.aborted) {
-          return;
-        }
-
-        this.#applyStreamChunk(chunk);
-        // Fan the chunk out to an external consumer (e.g. the remote handler
-        // forwarding it over the network) while the Core stays the authority
-        // for state. The forward happens only for live, non-aborted chunks.
-        observer?.onChunk(chunk);
-      },
-    });
-
-    if (!this.#isCurrentInvocation(invocationId) || options.signal?.aborted) {
-      // Superseded or aborted: a newer invoke()/abort()/reset() has taken over.
-      // Do NOT touch surfaced state here — the same regularity the invoke() body
-      // and catch follow (a stale continuation never mutates surfaced state, so a
-      // late result cannot win). Flipping #setStreaming(false) in this branch
-      // would corrupt a *newer* stream invocation that has already set
-      // streaming=true (the bundled SDK provider resolves a partial response on
-      // abort rather than throwing, so this branch is reachable). The owning
-      // operation (abort/reset, or the newer invoke's own #invokeStream) is
-      // responsible for the streaming flag.
-      return response;
+    // No name here, and no rule of our own about names: let the provider decide (a
+    // remote server with a pinned function, or an AwsLambdaProvider with its own
+    // policy). Without a provider the invocation fails as a configuration error.
+    if (isDecidedElsewhere && !selectFunctionName(this.#functionName, policy)) {
+      return "";
     }
 
-    this.#setDone(true);
-    this.#setStreaming(false);
-    return response;
+    return resolveFunctionName(this.#functionName, policy);
   }
 
-  #applyStreamChunk(chunk: LambdaStreamChunk): void {
-    this.#setChunks([...this.#chunks, chunk.chunk]);
+  // Buffer-and-replay fallback: the provider has no live streaming path, so the
+  // buffered response is projected as the stream surface after completion.
+  // `response.firstByteLatency` here is the value the server/provider measured and
+  // serialized into the buffered response, replayed verbatim — it is NOT
+  // consumer-/browser-perceived first-byte latency, since nothing arrived
+  // incrementally. The property's meaning is contract-stable; only its fidelity
+  // differs by transport (SPEC 9.2, ADR 0001 backward-compatible fallback).
+  #replaySteps(response: LambdaInvokeResponse): Array<() => void> {
+    return [
+      () => this.#setStreaming(true),
+      () => this.#setChunks(response.chunks ?? []),
+      () => this.#setText(response.text ?? ""),
+      () => this.#setFirstByteLatency(response.firstByteLatency ?? null),
+      // Keep the "first-byte latency captured once" invariant consistent across
+      // paths. No live chunks follow this buffered fallback today, but marking
+      // it captured here means the capture flag is the single source of truth
+      // regardless of which path set the value (defensive consistency).
+      () => { this.#firstByteLatencyCaptured = true; },
+      () => this.#setDone(true),
+      () => this.#setStreaming(false),
+    ];
+  }
 
-    const nextText = this.#text + (chunk.textDelta ?? chunk.chunk);
-    this.#setText(nextText);
-
-    // Capture first-byte latency exactly once, from the first chunk that reports
-    // it (a `firstByteLatency` of `undefined` means "this chunk does not carry
-    // it"; an explicit `null` means "measured-as-not-available" and still counts
-    // as captured, so a later chunk cannot overwrite it).
-    if (!this.#firstByteLatencyCaptured && chunk.firstByteLatency !== undefined) {
-      this.#firstByteLatencyCaptured = true;
-      this.#setFirstByteLatency(chunk.firstByteLatency);
-    }
+  #applyStreamChunk(invocationId: number, chunk: LambdaStreamChunk): boolean {
+    return this.#apply(invocationId, [
+      () => this.#appendChunk(chunk.chunk),
+      () => this.#setText(this.#text + (chunk.textDelta ?? chunk.chunk)),
+      // Capture first-byte latency exactly once, from the first chunk that reports
+      // it (a `firstByteLatency` of `undefined` means "this chunk does not carry
+      // it"; an explicit `null` means "measured-as-not-available" and still counts
+      // as captured, so a later chunk cannot overwrite it).
+      () => {
+        if (!this.#firstByteLatencyCaptured && chunk.firstByteLatency !== undefined) {
+          this.#firstByteLatencyCaptured = true;
+          this.#setFirstByteLatency(chunk.firstByteLatency);
+        }
+      },
+    ]);
   }
 
   abort(): void {
-    const hadActiveInvocation = this.#activeController !== null || this.#invoking || this.#streaming;
-    this.#nextInvocation();
-    this.#activeController?.abort();
-    this.#activeController = null;
-    if (hadActiveInvocation) {
-      const abortedError = { code: "LAMBDA_ABORTED", message: "Invocation was aborted" } as const;
-      this.#setError(abortedError);
-      if (this.#mode === "stream") {
-        this.#setStreamError(abortedError);
-      }
-    }
-    this.#setInvoking(false);
-    this.#setStreaming(false);
+    const active = this.#active;
+    const hadActiveInvocation = active !== null || this.#invoking || this.#streaming;
+    const invocationId = this.#nextInvocation();
+    this.#active = null;
+    active?.controller.abort();
+
+    const abortedError = { code: "LAMBDA_ABORTED", message: "Invocation was aborted" } as const;
+    this.#apply(invocationId, [
+      ...(hadActiveInvocation ? [
+        () => this.#setError(abortedError),
+        ...((active?.mode ?? this.#mode) === "stream" ? [() => this.#setStreamError(abortedError)] : []),
+      ] : []),
+      () => this.#setInvoking(false),
+      () => this.#setStreaming(false),
+    ]);
   }
 
   reset(): void {
-    this.#nextInvocation();
-    this.#activeController?.abort();
-    this.#activeController = null;
-    this.#clearOutputs();
-    this.#setInvoking(false);
+    const active = this.#active;
+    const invocationId = this.#nextInvocation();
+    this.#active = null;
+    active?.controller.abort();
+    this.#apply(invocationId, [
+      ...this.#clearOutputSteps(),
+      () => this.#setInvoking(false),
+    ]);
   }
 
-  #clearOutputs(): void {
-    this.#setResult(null);
-    this.#setError(null);
-    this.#setDuration(null);
-    this.#setRequestId(null);
-    this.#setStatusCode(null);
-    this.#setFunctionError(null);
-    this.#setExecutedVersion(null);
-    this.#setLogResult(null);
-    this.#setStreaming(false);
-    this.#setChunks([]);
-    this.#setText("");
-    this.#setDone(false);
-    this.#setFirstByteLatency(null);
-    this.#firstByteLatencyCaptured = false;
-    this.#setStreamError(null);
+  #clearOutputSteps(): Array<() => void> {
+    return [
+      () => this.#setResult(null),
+      () => this.#setError(null),
+      () => this.#setDuration(null),
+      () => this.#setRequestId(null),
+      () => this.#setStatusCode(null),
+      () => this.#setFunctionError(null),
+      () => this.#setExecutedVersion(null),
+      () => this.#setLogResult(null),
+      () => this.#setStreaming(false),
+      () => this.#setChunks([]),
+      () => this.#setText(""),
+      () => this.#setDone(false),
+      () => this.#setFirstByteLatency(null),
+      () => { this.#firstByteLatencyCaptured = false; },
+      () => this.#setStreamError(null),
+    ];
   }
 
   #setInvoking(value: boolean): void { if (this.#invoking === value) return; this.#invoking = value; this.#dispatch("lambda-invoke:invoking-changed", value); }
@@ -437,7 +441,7 @@ export class LambdaCore extends EventTarget {
   #setResult(value: unknown): void { if (this.#result === value) return; this.#result = value; this.#dispatch("lambda-invoke:result-changed", value); }
   // Errors dedup by identity (===), like every other field. This never
   // suppresses a genuine new error: every error producer (abort(),
-  // setPinPolicy/#trySetXxx failures, the invoke() catch) builds a FRESH
+  // a policy denial, the invoke() catch) builds a FRESH
   // LambdaError object via toLambdaError, so each is a new reference and fires.
   // Identity dedup only suppresses re-setting the exact same reference (e.g.
   // clearOutputs setting null when already null). Re-emitting the same error
@@ -451,6 +455,9 @@ export class LambdaCore extends EventTarget {
   #setLogResult(value: string | null): void { if (this.#logResult === value) return; this.#logResult = value; this.#dispatch("lambda-invoke:log-result-changed", value); }
   #setStreaming(value: boolean): void { if (this.#streaming === value) return; this.#streaming = value; this.#dispatch("lambda-invoke:streaming-changed", value); }
   #setChunks(value: string[]): void { if (stringArraysEqual(this.#chunks, value)) return; this.#chunks = [...value]; this.#dispatch("lambda-invoke:chunks-changed", this.chunks); }
+  // Grows the list in place. Going through #setChunks would copy and compare the whole
+  // list for every chunk; the getter and the event still hand out copies.
+  #appendChunk(value: string): void { this.#chunks.push(value); this.#dispatch("lambda-invoke:chunks-changed", this.chunks); }
   #setText(value: string): void { if (this.#text === value) return; this.#text = value; this.#dispatch("lambda-invoke:text-changed", value); }
   #setDone(value: boolean): void { if (this.#done === value) return; this.#done = value; this.#dispatch("lambda-invoke:done-changed", value); }
   #setFirstByteLatency(value: number | null): void { if (this.#firstByteLatency === value) return; this.#firstByteLatency = value; this.#dispatch("lambda-invoke:first-byte-latency-changed", value); }
@@ -471,9 +478,36 @@ export class LambdaCore extends EventTarget {
     return invocationId === this.#activeInvocationId;
   }
 
+  // Runs state writes in order and stops at the first one after which the operation is
+  // no longer current. Every write dispatches an event synchronously, and a listener may
+  // call invoke()/abort()/reset() from it (retrying from `lambda-invoke:error` is the
+  // ordinary case). From that moment the newer operation owns the state, so the rest of
+  // the older sequence must not be written. Returns whether the operation is still
+  // current. Do not write surfaced state outside of it.
+  #apply(invocationId: number, steps: ReadonlyArray<() => void>): boolean {
+    for (const step of steps) {
+      if (!this.#isCurrentInvocation(invocationId)) {
+        return false;
+      }
+      step();
+    }
+
+    return this.#isCurrentInvocation(invocationId);
+  }
+
   #dispatch(eventName: string, detail: unknown): void {
     this.#target.dispatchEvent(new CustomEvent(eventName, { detail, bubbles: true }));
   }
+}
+
+// `functionErrorDetails` stays off the message and goes on `cause`: the message is
+// public, the details are the function's own text.
+function toFunctionError(response: LambdaInvokeResponse): LambdaError {
+  return {
+    code: "LAMBDA_FUNCTION_ERROR",
+    message: `Lambda function returned ${response.functionError}`,
+    ...(response.functionErrorDetails ? { cause: response.functionErrorDetails } : {}),
+  };
 }
 
 function now(): number {
