@@ -88,14 +88,17 @@ export declare class LambdaCore extends EventTarget {
     get pinPolicy(): Readonly<LambdaPinPolicy>;
     get hasProvider(): boolean;
     setProvider(provider: ILambdaProvider | null): void;
+    /** Own a policy from now on, or stop owning one (`null`). The next invoke() applies it. */
     setPinPolicy(policy: LambdaPinPolicy | null): void;
     /**
      * Run an invocation. Resolves to the response on success, or `undefined` when
      * no result is surfaced — the reason is reflected on the `error` property:
-     * policy denial (`LAMBDA_POLICY_DENIED`), misconfiguration (`LAMBDA_CONFIG_ERROR`),
-     * transport/Lambda failure (`LAMBDA_INVOKE_FAILED`), or abort (`LAMBDA_ABORTED`).
-     * A call superseded by a newer invoke()/abort()/reset() also resolves
-     * `undefined` and never overwrites the newer invocation's state. Never rejects.
+     * policy denial (`LAMBDA_POLICY_DENIED`), a missing functionName
+     * (`LAMBDA_INPUT_ERROR`), misconfiguration (`LAMBDA_CONFIG_ERROR`),
+     * transport/Lambda failure (`LAMBDA_INVOKE_FAILED` / `LAMBDA_PROVIDER_ERROR`), or
+     * abort (`LAMBDA_ABORTED`). A call superseded by a newer invoke()/abort()/reset()
+     * also resolves `undefined`, whatever its provider returns later, and never
+     * overwrites the newer invocation's state. Never rejects.
      */
     invoke(options?: Partial<LambdaInvokeOptions>, observer?: LambdaStreamObserver): Promise<LambdaInvokeResponse | undefined>;
     abort(): void;

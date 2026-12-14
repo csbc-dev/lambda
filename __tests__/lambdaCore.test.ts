@@ -438,17 +438,202 @@ describe("LambdaCore", () => {
     expect(errorEvents).toHaveLength(1);
   });
 
-  it("does not throw a raw exception when setPinPolicy invalidates the current functionName", () => {
-    const core = new LambdaCore();
-    core.setPinPolicy({ allowedFunctionNames: ["safe-function"] });
+  it("judges an input that was set before the policy changed at the next invoke()", async () => {
+    const invoke = vi.fn(async () => okResponse());
+    const core = new LambdaCore(undefined, { invoke });
+    core.setPinPolicy({ allowedFunctionNames: ["safe-function"], allowedQualifiers: ["v1"] });
     core.functionName = "safe-function";
-    expect(core.functionName).toBe("safe-function");
+    core.qualifier = "v1";
+    await core.invoke({ payload: null });
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    // The tighter policy does not throw and reports nothing by itself ...
+    expect(() => core.setPinPolicy({ allowedFunctionNames: ["other-function"] })).not.toThrow();
     expect(core.error).toBeNull();
 
-    // Re-pinning to a policy that excludes the current functionName must surface
-    // a normalized LAMBDA_POLICY_DENIED on the error face, not throw a raw error.
-    expect(() => core.setPinPolicy({ allowedFunctionNames: ["other-function"] })).not.toThrow();
+    // ... but the value it excludes can no longer run.
+    await core.invoke({ payload: null });
     expect(core.error).toMatchObject({ code: "LAMBDA_POLICY_DENIED" });
+
+    core.setPinPolicy({ allowedFunctionNames: ["safe-function"], allowedQualifiers: ["v2"] });
+    await core.invoke({ payload: null });
+    expect(core.error).toMatchObject({ code: "LAMBDA_POLICY_DENIED", message: "qualifier is not allowed by policy" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("never runs the previous function in place of one that was refused or cleared", async () => {
+    const invoke = vi.fn(async () => okResponse());
+    const core = new LambdaCore(undefined, { invoke });
+    core.setPinPolicy({ allowedFunctionNames: ["delete-user", "get-user"] });
+    core.functionName = "delete-user";
+
+    core.functionName = "typo-user";
+    expect(core.functionName).toBe("typo-user");
+    await core.invoke({ payload: null });
+    expect(core.error).toMatchObject({ code: "LAMBDA_POLICY_DENIED" });
+
+    core.functionName = "";
+    await core.invoke({ payload: null });
+    expect(core.error).toMatchObject({ code: "LAMBDA_INPUT_ERROR", message: "functionName is required" });
+
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("reads a pinned axis as its pin, whatever was assigned", () => {
+    const core = new LambdaCore();
+    core.functionName = "other";
+    core.qualifier = "dev";
+    core.logType = "Tail";
+    core.setPinPolicy({ pinnedFunctionName: "pinned", pinnedQualifier: "live" });
+
+    expect(core.functionName).toBe("pinned");
+    expect(core.qualifier).toBe("live");
+    expect(core.logType).toBe("None");
+
+    // Without a policy of its own the Core forwards the request as it is.
+    core.setPinPolicy(null);
+    expect([core.functionName, core.qualifier, core.logType]).toEqual(["other", "dev", "Tail"]);
+  });
+
+  it("requires a functionName from a provider that does not decide it", async () => {
+    const invoke = vi.fn(async () => okResponse());
+    const core = new LambdaCore(undefined, { invoke });
+    await core.invoke({ payload: null });
+    expect(core.error).toMatchObject({ code: "LAMBDA_INPUT_ERROR" });
+    expect(invoke).not.toHaveBeenCalled();
+
+    core.setProvider({ invoke, resolvesFunctionName: true });
+    await core.invoke({ payload: null });
+    expect(core.error).toBeNull();
+    expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ functionName: "" }));
+  });
+
+  it("brings streaming down when a denied invoke() supersedes a stream", async () => {
+    const core = new LambdaCore(undefined, pendingStreamProvider());
+    core.setPinPolicy({ allowedFunctionNames: ["chat"] });
+    void core.invoke({ functionName: "chat", payload: null, mode: "stream" });
+    expect(core.streaming).toBe(true);
+
+    await core.invoke({ functionName: "forbidden" });
+
+    expect(core.streaming).toBe(false);
+    expect(core.invoking).toBe(false);
+    expect(core.error).toMatchObject({ code: "LAMBDA_POLICY_DENIED" });
+  });
+
+  it("keeps the mode an invocation started in, whatever mode is set meanwhile", async () => {
+    const failing: ILambdaProvider = {
+      invoke: vi.fn(),
+      invokeStream: vi.fn(async (_options, observer) => {
+        observer.onChunk({ chunk: "a" });
+        await Promise.resolve();
+        throw new Error("boom");
+      }),
+    };
+    const core = new LambdaCore(undefined, failing);
+    core.functionName = "chat";
+    core.mode = "stream";
+    const failed = core.invoke({ payload: null });
+    core.mode = "buffered";
+    await failed;
+    expect(core.streaming).toBe(false);
+    expect(core.streamError).toMatchObject({ code: "LAMBDA_INVOKE_FAILED" });
+
+    core.setProvider(pendingStreamProvider());
+    core.mode = "stream";
+    void core.invoke({ payload: null });
+    core.mode = "buffered";
+    core.abort();
+    expect(core.streaming).toBe(false);
+    expect(core.streamError).toMatchObject({ code: "LAMBDA_ABORTED" });
+  });
+
+  it.each(["reset", "abort"] as const)("does not start an invocation that a listener ended with %s()", async (command) => {
+    const provider = pendingStreamProvider();
+    const core = new LambdaCore(undefined, provider);
+    core.functionName = "chat";
+    core.mode = "stream";
+    core.addEventListener("lambda-invoke:invoking-changed", (event) => {
+      if ((event as CustomEvent).detail === true) core[command]();
+    });
+
+    await expect(core.invoke({ payload: null })).resolves.toBeUndefined();
+
+    expect(provider.invokeStream).not.toHaveBeenCalled();
+    expect(core.invoking).toBe(false);
+    expect(core.streaming).toBe(false);
+  });
+
+  it("lets an error listener retry without the failed call writing over the retry", async () => {
+    let calls = 0;
+    const provider: ILambdaProvider = {
+      invoke: vi.fn(),
+      invokeStream: vi.fn(async (_options, observer) => {
+        if (++calls === 1) throw new Error("first");
+        observer.onChunk({ chunk: "a", textDelta: "a" });
+        await Promise.resolve();
+        return okResponse({ result: "second" });
+      }),
+    };
+    const core = new LambdaCore(undefined, provider);
+    core.functionName = "chat";
+    core.mode = "stream";
+    let retry: Promise<unknown> | undefined;
+    core.addEventListener("lambda-invoke:error", (event) => {
+      if ((event as CustomEvent).detail && !retry) {
+        retry = core.invoke();
+        // The retry is live from here on: nothing of the failed call may follow.
+        queueMicrotask(() => { during = [core.invoking, core.streaming, core.streamError]; });
+      }
+    });
+    let during: unknown[] = [];
+
+    await core.invoke({ payload: null });
+    await retry;
+
+    expect(during).toEqual([true, true, null]);
+    expect(core.streamError).toBeNull();
+    expect(core.error).toBeNull();
+    expect(core.result).toBe("second");
+    expect(core.done).toBe(true);
+    expect(core.streaming).toBe(false);
+  });
+
+  it("finishes on the provider it started with", async () => {
+    let finish: () => void = () => {};
+    const core = new LambdaCore(undefined, {
+      invoke: vi.fn(),
+      invokeStream: vi.fn(() => new Promise<LambdaInvokeResponse>((resolve) => { finish = () => resolve(okResponse({ result: "done" })); })),
+    });
+    core.functionName = "chat";
+    const invocation = core.invoke({ payload: null, mode: "stream" });
+    core.setProvider(null);
+    finish();
+    await invocation;
+
+    expect(core.result).toBe("done");
+    expect(core.error).toBeNull();
+  });
+
+  it("resolves an aborted call to undefined even when its provider answers later", async () => {
+    let finish: () => void = () => {};
+    const core = new LambdaCore(undefined, {
+      invoke: vi.fn(() => new Promise<LambdaInvokeResponse>((resolve) => { finish = () => resolve(okResponse({ result: "late" })); })),
+    });
+    core.functionName = "slow";
+    const invocation = core.invoke({ payload: null });
+    core.abort();
+    finish();
+
+    await expect(invocation).resolves.toBeUndefined();
+  });
+
+  it("keeps functionErrorDetails on the error's cause, not in its message", async () => {
+    const core = new LambdaCore(undefined, {
+      invoke: vi.fn(async () => okResponse({ functionError: "Unhandled", functionErrorDetails: "quota exceeded" })),
+    });
+    await core.invoke({ functionName: "f", payload: null });
+    expect(core.error).toEqual({ code: "LAMBDA_FUNCTION_ERROR", message: "Lambda function returned Unhandled", cause: "quota exceeded" });
   });
 
   it("captures first-byte latency once, even when the first chunk reports null", async () => {
@@ -534,3 +719,17 @@ describe("LambdaCore", () => {
     expect(core.error).toBeNull();
   });
 });
+
+function okResponse(overrides: Partial<LambdaInvokeResponse> = {}): LambdaInvokeResponse {
+  return { result: null, statusCode: 200, functionError: null, executedVersion: null, requestId: "req", logResult: null, ...overrides };
+}
+
+function pendingStreamProvider(): ILambdaProvider {
+  return {
+    invoke: vi.fn(),
+    invokeStream: vi.fn((_options, observer) => {
+      observer.onChunk({ chunk: "a", textDelta: "a" });
+      return new Promise<LambdaInvokeResponse>(() => {});
+    }),
+  };
+}

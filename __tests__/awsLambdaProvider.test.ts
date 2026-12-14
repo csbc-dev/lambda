@@ -318,6 +318,7 @@ describe("AwsLambdaProvider", () => {
         { PayloadChunk: { Payload: new TextEncoder().encode("a") } },
         { PayloadChunk: { Payload: new TextEncoder().encode("b") } },
         { PayloadChunk: { Payload: new TextEncoder().encode("c") } },
+        { InvokeComplete: {} },
       ]),
     }));
     const received: Array<number | null | undefined> = [];

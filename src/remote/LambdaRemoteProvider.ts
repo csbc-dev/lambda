@@ -1,4 +1,4 @@
-import { toLambdaError } from "../raiseError.js";
+import { LambdaPackageError, toLambdaError } from "../raiseError.js";
 import type {
   ILambdaProvider,
   LambdaError,
@@ -12,6 +12,9 @@ import type {
 } from "../types.js";
 
 export class LambdaRemoteProvider implements ILambdaProvider {
+  // The server owns the pin policy, so it can complete a request without a name.
+  readonly resolvesFunctionName = true;
+
   #url: string;
   #fetch: typeof fetch;
   #headers: HeadersInit;
@@ -36,11 +39,12 @@ export class LambdaRemoteProvider implements ILambdaProvider {
   }
 
   async invokeStream(options: LambdaInvokeOptions, observer: LambdaStreamObserver): Promise<LambdaInvokeResponse> {
+    const startedAt = now();
     const response = await this.#post({ ...options, mode: "stream" });
     const contentType = response.headers.get("content-type") ?? "";
 
     if (response.body && isNdjson(contentType)) {
-      return this.#readStreamResponse(response.body, observer, options.signal);
+      return this.#readStreamResponse(response.body, observer, startedAt, options.signal);
     }
 
     // Backward-compatible fallback: a server that returns one buffered JSON
@@ -76,6 +80,14 @@ export class LambdaRemoteProvider implements ILambdaProvider {
     });
 
     if (!response.ok) {
+      // The handler answers a failed request with `{ ok: false, error }`, and its code is
+      // the authoritative classification in both modes (SPEC 13.1). Only a failure that
+      // something else produced (a proxy, a wrong URL) is named by its HTTP status.
+      const wireError = await readWireError(response);
+      if (wireError) {
+        throw wireError;
+      }
+
       const statusText = response.statusText ? ` ${response.statusText}` : "";
       throw toLambdaError(new Error(`Remote Lambda invoke failed with HTTP ${response.status}${statusText}`), "LAMBDA_PROVIDER_ERROR");
     }
@@ -92,18 +104,21 @@ export class LambdaRemoteProvider implements ILambdaProvider {
       throw toLambdaError(new Error(`Remote Lambda invoke returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`), "LAMBDA_PROVIDER_ERROR");
     }
 
-    if (!payload.ok) {
-      throw toLambdaError(payload.error, "LAMBDA_PROVIDER_ERROR");
+    if (isRecord(payload) && payload.ok === true && isRecord(payload.response)) {
+      return payload.response;
     }
 
-    return payload.response;
+    throw toWireError(payload)
+      ?? toLambdaError(new Error("Remote Lambda invoke returned an unexpected response"), "LAMBDA_PROVIDER_ERROR");
   }
 
-  async #readStreamResponse(body: ReadableStream<Uint8Array>, observer: LambdaStreamObserver, signal?: AbortSignal): Promise<LambdaInvokeResponse> {
+  async #readStreamResponse(body: ReadableStream<Uint8Array>, observer: LambdaStreamObserver, startedAt: number, signal?: AbortSignal): Promise<LambdaInvokeResponse> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    let text = "";
+    let firstByteLatency: number | null = null;
     let buffer = "";
-    let receivedChunk = false;
     let result: LambdaInvokeResponse | undefined;
     let failure: LambdaError | undefined;
 
@@ -120,18 +135,33 @@ export class LambdaRemoteProvider implements ILambdaProvider {
         throw toLambdaError(new Error(`Remote Lambda stream returned invalid NDJSON: ${error instanceof Error ? error.message : String(error)}`), "LAMBDA_PROVIDER_ERROR");
       }
 
+      if (!isRecord(event)) {
+        throw toLambdaError(new Error("Remote Lambda stream returned invalid NDJSON: not an event"), "LAMBDA_PROVIDER_ERROR");
+      }
+
       if (event.type === "chunk") {
-        receivedChunk = true;
-        observer.onChunk({ chunk: event.chunk, textDelta: event.textDelta, firstByteLatency: event.firstByteLatency });
+        // `firstByteLatency` is what this side waited for, network included (SPEC 7.2).
+        // The event carries the server's own measurement, which is not that.
+        const isFirst = chunks.length === 0;
+        firstByteLatency ??= now() - startedAt;
+        chunks.push(event.chunk);
+        text += event.textDelta ?? event.chunk;
+        observer.onChunk({ chunk: event.chunk, textDelta: event.textDelta, firstByteLatency: isFirst ? firstByteLatency : undefined });
       } else if (event.type === "result") {
         result = event.response;
       } else if (event.type === "error") {
         failure = event.error;
       }
+      // Any other type is ignored, so that a newer server can add event types.
     };
 
+    // The first terminal event ends the invocation. Waiting for the connection to close
+    // would leave the caller pending behind a proxy that keeps it open, and would let a
+    // later event replace an outcome that was already complete.
+    const isTerminated = (): boolean => result !== undefined || failure !== undefined;
+
     try {
-      for (;;) {
+      while (!isTerminated()) {
         // Stop reading and projecting as soon as the invocation is aborted.
         // fetch's own abort also rejects reader.read(), but checking the signal
         // explicitly guarantees we never emit a chunk after abort and frees the
@@ -151,7 +181,7 @@ export class LambdaRemoteProvider implements ILambdaProvider {
         buffer += decoder.decode(value, { stream: true });
 
         let newlineIndex = buffer.indexOf("\n");
-        while (newlineIndex >= 0) {
+        while (newlineIndex >= 0 && !isTerminated()) {
           if (signal?.aborted) {
             await reader.cancel().catch(() => {});
             throw toLambdaError(new Error("Remote Lambda stream aborted"), "LAMBDA_ABORTED");
@@ -162,8 +192,12 @@ export class LambdaRemoteProvider implements ILambdaProvider {
         }
       }
 
-      buffer += decoder.decode();
-      handleLine(buffer);
+      if (isTerminated()) {
+        void reader.cancel().catch(() => {});
+      } else {
+        buffer += decoder.decode();
+        handleLine(buffer);
+      }
     } catch (error) {
       await reader.cancel().catch(() => {});
       throw error;
@@ -180,12 +214,39 @@ export class LambdaRemoteProvider implements ILambdaProvider {
     // A server that streamed NDJSON but delivered chunks only in the terminal
     // result (for example, a non-streaming provider behind the streaming
     // handler) still needs its chunks projected to the observer.
-    if (!receivedChunk) {
+    if (chunks.length === 0) {
       replayBufferedChunks(result, observer);
+      return result;
     }
 
-    return result;
+    // The terminal event does not repeat what was streamed, so put it back together for
+    // callers that read the resolved response.
+    return { ...result, chunks, text, firstByteLatency };
   }
+}
+
+async function readWireError(response: Response): Promise<LambdaError | null> {
+  try {
+    return toWireError(await response.json());
+  } catch {
+    return null;
+  }
+}
+
+function toWireError(payload: unknown): LambdaError | null {
+  if (!isRecord(payload) || payload.ok !== false || !isRecord(payload.error) || typeof payload.error.message !== "string") {
+    return null;
+  }
+
+  return toLambdaError(payload.error, "LAMBDA_PROVIDER_ERROR");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function now(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
 function isNdjson(contentType: string): boolean {

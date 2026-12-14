@@ -11,7 +11,7 @@ var __classPrivateFieldSet = (this && this.__classPrivateFieldSet) || function (
 };
 var _LambdaStream_instances, _LambdaStream_parent, _LambdaStream_streaming, _LambdaStream_chunks, _LambdaStream_text, _LambdaStream_done, _LambdaStream_firstByteLatency, _LambdaStream_streamError, _LambdaStream_syncQueued, _LambdaStream_boundSync, _LambdaStream_attachToParent, _LambdaStream_detachFromParent, _LambdaStream_syncFromParent, _LambdaStream_queueSyncFromParent, _LambdaStream_setStreaming, _LambdaStream_setChunks, _LambdaStream_setText, _LambdaStream_setDone, _LambdaStream_setFirstByteLatency, _LambdaStream_setStreamError;
 import { getConfig } from "../config.js";
-import { raiseError } from "../raiseError.js";
+import { LambdaPackageError, toLambdaError } from "../raiseError.js";
 import { LambdaCore } from "../core/LambdaCore.js";
 const HTMLElementBase = (globalThis.HTMLElement ?? class extends EventTarget {
 });
@@ -67,7 +67,14 @@ _LambdaStream_parent = new WeakMap(), _LambdaStream_streaming = new WeakMap(), _
         candidate = null;
     }
     if (!(candidate instanceof HTMLElement) || !isLambdaInvokeHost(candidate)) {
-        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setStreamError).call(this, raiseError(this, "lambda-stream:error", new Error("lambda-stream requires a parent lambda-invoke"), "LAMBDA_PARENT_REQUIRED"));
+        // Drop what a former parent projected: an orphan that still says
+        // `streaming: true` would wait for a stream it can no longer see.
+        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setStreaming).call(this, false);
+        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setChunks).call(this, []);
+        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setText).call(this, "");
+        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setDone).call(this, false);
+        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setFirstByteLatency).call(this, null);
+        __classPrivateFieldGet(this, _LambdaStream_instances, "m", _LambdaStream_setStreamError).call(this, toLambdaError(new LambdaPackageError("lambda-stream requires a parent lambda-invoke"), "LAMBDA_PARENT_REQUIRED"));
         return;
     }
     __classPrivateFieldSet(this, _LambdaStream_parent, candidate, "f");

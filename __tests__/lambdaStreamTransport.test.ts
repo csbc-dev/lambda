@@ -20,8 +20,11 @@ describe("remote streaming transport (NDJSON)", () => {
     expect(events[1]).toMatchObject({ type: "chunk", chunk: "llo" });
     expect(events[2]).toMatchObject({
       type: "result",
-      response: { text: "Hello", requestId: "req-stream-transport" },
+      response: { requestId: "req-stream-transport" },
     });
+    // Already sent as chunk events; repeating it would send the stream twice more.
+    expect(events[2]!.response).not.toHaveProperty("chunks");
+    expect(events[2]!.response).not.toHaveProperty("text");
   });
 
   it("delivers chunks to the browser provider as events, not a post-completion replay", async () => {
@@ -94,6 +97,59 @@ describe("remote streaming transport (NDJSON)", () => {
 
     resolveB();
     expect((await bPromise).status).toBe(200);
+  });
+
+  it("keeps the chunks in the result when none were streamed", async () => {
+    const core = new LambdaCore(undefined, { invoke: vi.fn(async () => ({
+      result: "xy", statusCode: 200, functionError: null, executedVersion: null, requestId: "req-replay", logResult: null, chunks: ["x", "y"], text: "xy", firstByteLatency: 9,
+    })) });
+    core.setPinPolicy({ pinnedFunctionName: "chat-stream" });
+    const received: string[] = [];
+    const response = await providerFor(createLambdaRemoteHandler(core)).invokeStream(
+      { functionName: "chat-stream", payload: null, mode: "stream" },
+      { onChunk: (chunk) => received.push(chunk.chunk) },
+    );
+    expect(received).toEqual(["x", "y"]);
+    expect(response).toMatchObject({ text: "xy", chunks: ["x", "y"] });
+  });
+
+  it("measures firstByteLatency on the side that waits, not on the server", async () => {
+    const slow = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return ndjsonResponse([
+        { type: "chunk", chunk: "a", firstByteLatency: 3 },
+        { type: "chunk", chunk: "b" },
+        { type: "result", response: { result: "ab", statusCode: 200, functionError: null, executedVersion: null, requestId: "req-latency", logResult: null, firstByteLatency: 3 } },
+      ]);
+    }) as unknown as typeof fetch;
+    const provider = new LambdaRemoteProvider({ url: "https://example.test/lambda", fetch: slow });
+    const reported: unknown[] = [];
+    const response = await provider.invokeStream(
+      { functionName: "chat-stream", payload: null, mode: "stream" },
+      { onChunk: (chunk) => reported.push(chunk.firstByteLatency) },
+    );
+    expect(reported[0]).toBeGreaterThan(40);
+    expect(reported[1]).toBeUndefined();
+    expect(response.firstByteLatency).toBe(reported[0]);
+  });
+
+  it("settles on the first terminal event without waiting for the connection to close", async () => {
+    let cancelled = false;
+    const lingering = (async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const event of [
+          { type: "chunk", chunk: "a" },
+          { type: "result", response: { result: "a", statusCode: 200, functionError: null, executedVersion: null, requestId: "req-first", logResult: null } },
+          { type: "chunk", chunk: "late" },
+          { type: "error", error: { code: "LAMBDA_INVOKE_FAILED", message: "late" } },
+        ]) controller.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+      },
+      cancel() { cancelled = true; },
+    }), { headers: { "content-type": "application/x-ndjson" } })) as unknown as typeof fetch;
+    const provider = new LambdaRemoteProvider({ url: "https://example.test/lambda", fetch: lingering });
+    const response = await provider.invokeStream({ functionName: "chat-stream", payload: null, mode: "stream" }, { onChunk: vi.fn() });
+    expect(response).toMatchObject({ requestId: "req-first", text: "a", chunks: ["a"] });
+    expect(cancelled).toBe(true);
   });
 
   it("surfaces a terminal error event as a rejected stream", async () => {
@@ -262,6 +318,7 @@ function streamCore(chunks: string[]): LambdaCore {
 function streamRequest(): Request {
   return new Request("https://example.test/lambda", {
     method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({
       command: "invoke",
       options: { functionName: "chat-stream", payload: { prompt: "hi" }, mode: "stream" },
@@ -272,6 +329,7 @@ function streamRequest(): Request {
 function bufferedRequest(): Request {
   return new Request("https://example.test/lambda", {
     method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({
       command: "invoke",
       options: { functionName: "chat-stream", payload: null, mode: "buffered" },

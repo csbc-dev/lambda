@@ -2,6 +2,8 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { createLambdaRemoteHandler, LambdaCore } from "@csbc-dev/lambda/server";
 
@@ -25,10 +27,25 @@ const staticRoots = new Map([
 const handler = createLambdaRemoteHandler(() => {
   const core = new LambdaCore();
   core.setProvider(createMockProvider());
+  // Demo only: the mock accepts any name, and the pages let you type one. The handler
+  // refuses a Core that does not say which functions may run, and a policy that does not
+  // mention qualifiers permits none, so leaving both open has to be written down. Pin
+  // them in production.
+  core.setPinPolicy({ allowFunctionNameOverride: true, allowQualifierOverride: true });
   return core;
 });
 
-createServer(async (request, response) => {
+createServer((request, response) => {
+  serve(request, response).catch((error) => {
+    console.error(error);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  });
+}).listen(port, () => {
+  console.log(`Lambda example server listening on http://localhost:${port}`);
+});
+
+async function serve(request, response) {
   const origin = request.headers.origin;
   if (origin && allowedOrigins.has(origin)) {
     response.setHeader("Access-Control-Allow-Origin", origin);
@@ -45,7 +62,7 @@ createServer(async (request, response) => {
 
   const url = new URL(request.url ?? "/", `http://localhost:${port}`);
   if (url.pathname === "/api/lambda") {
-    await sendFetchResponse(response, await handler(toFetchRequest(request, url)));
+    await sendFetchResponse(response, await handler(toFetchRequest(request, response, url)));
     return;
   }
 
@@ -61,16 +78,23 @@ createServer(async (request, response) => {
 
   response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
   response.end("Not found");
-}).listen(port, () => {
-  console.log(`Lambda example server listening on http://localhost:${port}`);
-});
+}
 
-function toFetchRequest(request, url) {
+// The two functions below adapt node:http to the handler's Request/Response. Both pass a
+// disconnect on: without it, `abort()` in the browser would leave the invocation running
+// here until Lambda answers.
+function toFetchRequest(request, response, url) {
+  const client = new AbortController();
+  response.on("close", () => {
+    if (!response.writableFinished) client.abort();
+  });
+
   return new Request(url, {
     method: request.method,
     headers: request.headers,
     body: request.method === "GET" || request.method === "HEAD" ? undefined : request,
     duplex: "half",
+    signal: client.signal,
   });
 }
 
@@ -81,13 +105,12 @@ async function sendFetchResponse(response, fetchResponse) {
     return;
   }
 
-  const reader = fetchResponse.body.getReader();
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    response.write(value);
+  try {
+    await pipeline(Readable.fromWeb(fetchResponse.body), response);
+  } catch (error) {
+    // The browser went away; pipeline() has cancelled the body.
+    if (error.code !== "ERR_STREAM_PREMATURE_CLOSE") throw error;
   }
-  response.end();
 }
 
 async function tryServeStatic(pathname, response) {

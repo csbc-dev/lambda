@@ -35,6 +35,13 @@ export interface LambdaInvokeResponse {
   executedVersion: string | null;
   requestId: string | null;
   logResult: string | null;
+  /**
+   * Lambda's description of a `functionError` that the result does not carry (a
+   * stream that fails after its first byte has no other place for it). Server-side
+   * only: the Core keeps it on the error's `cause`, and the remote handler passes it
+   * to `onError` instead of the browser.
+   */
+  functionErrorDetails?: string | null;
   chunks?: string[];
   text?: string;
   firstByteLatency?: number | null;
@@ -60,20 +67,33 @@ export interface LambdaSdkClientLike {
   send(command: object, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
 }
 
+/**
+ * Which values of a security-sensitive input an invocation may use. The
+ * `allow…Override` flags open an axis only when they are exactly `true`.
+ */
 export interface LambdaPinPolicy {
   pinnedFunctionName?: string;
   pinnedQualifier?: string | null;
+  /** Defaults to "None": tail logs reach a client only through `allowLogTypeOverride`. */
   pinnedLogType?: "None" | "Tail";
   allowFunctionNameOverride?: boolean;
   allowQualifierOverride?: boolean;
   allowLogTypeOverride?: boolean;
   allowedFunctionNames?: readonly string[];
+  /**
+   * An omitted qualifier is judged as "$LATEST", the version AWS would run. Defaults to
+   * that version alone when neither `pinnedQualifier` nor `allowQualifierOverride` is set.
+   */
   allowedQualifiers?: readonly string[];
 }
 
 export interface AwsLambdaProviderOptions {
   invoker?: LambdaInvoker;
   streamInvoker?: LambdaStreamInvoker;
+  /**
+   * The AWS SDK client to use. The default client does not retry, because a retry can
+   * run the function a second time. Pass your own client to choose another policy.
+   */
   sdkClient?: LambdaSdkClientLike;
   policy?: LambdaPinPolicy;
 }
@@ -97,7 +117,9 @@ export type LambdaRemoteInvokeResponse =
  * NDJSON wire protocol for streaming remote invocation. The server-owned
  * handler emits one JSON object per line: zero or more `chunk` events as the
  * Lambda response streams in, terminated by exactly one `result` or `error`
- * event. The buffered (non-stream) path keeps using `LambdaRemoteInvokeResponse`.
+ * event. A `result` that follows `chunk` events leaves out `chunks` and `text`: the
+ * reader already has them. The buffered (non-stream) path keeps using
+ * `LambdaRemoteInvokeResponse`.
  */
 export type LambdaRemoteStreamEvent =
   | { type: "chunk"; chunk: string; textDelta?: string; firstByteLatency?: number | null }
@@ -105,6 +127,12 @@ export type LambdaRemoteStreamEvent =
   | { type: "error"; error: LambdaError };
 
 export interface ILambdaProvider {
+  /**
+   * Set when the provider decides the function name itself, from its own policy or on
+   * a server. The Core then passes an empty `functionName` through instead of refusing
+   * an invocation that the provider can complete.
+   */
+  readonly resolvesFunctionName?: boolean;
   invoke(options: LambdaInvokeOptions): Promise<LambdaInvokeResponse>;
   invokeStream?(options: LambdaInvokeOptions, observer: LambdaStreamObserver): Promise<LambdaInvokeResponse>;
 }

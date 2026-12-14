@@ -130,10 +130,14 @@ export class LambdaInvoke extends HTMLElementBase {
      * `undefined` (it never rejects) when the invocation does not produce a
      * surfaced result, in which case the failure is reflected on the bindable
      * `error` property:
-     * - input/policy rejection (`functionName`/`qualifier` denied by pin policy) — `error.code === "LAMBDA_POLICY_DENIED"`
-     * - no provider attached or missing `functionName` — `error.code === "LAMBDA_CONFIG_ERROR"`
-     * - transport/provider/Lambda failure — `error.code === "LAMBDA_INVOKE_FAILED"`
+     * - policy rejection (`functionName`/`qualifier` denied by pin policy, here or on the server) — `error.code === "LAMBDA_POLICY_DENIED"`
+     * - no `functionName`, and neither this element nor the server supplies one — `error.code === "LAMBDA_INPUT_ERROR"`
+     * - no provider attached — `error.code === "LAMBDA_CONFIG_ERROR"`
+     * - the request or the stream broke off — `error.code === "LAMBDA_INVOKE_FAILED"`
+     * - the Lambda service or the remote endpoint failed — `error.code === "LAMBDA_PROVIDER_ERROR"`
      * - aborted, or superseded by a newer invoke()/abort()/reset() before completing — resolves `undefined`; an aborted call sets `error.code === "LAMBDA_ABORTED"`, a superseded call leaves the newer invocation's state intact
+     *
+     * `functionName` may stay empty when the attached server pins the function.
      *
      * Callers must not assume a defined return value implies success-only flow;
      * read `error`/`result` for authoritative state.

@@ -329,6 +329,7 @@ describe("lambda integration", () => {
 
     const response = await handler(new Request("https://example.test/lambda", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         command: "invoke",
         options: {
@@ -365,6 +366,7 @@ describe("lambda integration", () => {
 
     const response = await handler(new Request("https://example.test/lambda", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         command: "invoke",
         options: {
@@ -384,12 +386,14 @@ describe("lambda integration", () => {
   });
 
   it("returns normalized JSON when remote core factory fails", async () => {
+    const onError = vi.fn();
     const handler = createLambdaRemoteHandler(() => {
       throw new Error("tenant config unavailable");
-    });
+    }, { onError });
 
     const response = await handler(new Request("https://example.test/lambda", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         command: "invoke",
         options: {
@@ -406,9 +410,13 @@ describe("lambda integration", () => {
       ok: false,
       error: {
         code: "LAMBDA_CONFIG_ERROR",
-        message: "tenant config unavailable",
+        message: "The Lambda endpoint is not configured correctly",
       },
     });
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "LAMBDA_CONFIG_ERROR", message: "tenant config unavailable" }),
+      expect.any(Request),
+    );
   });
 
   it("does not leak raw provider error internals (cause/$metadata) across the wire (buffered)", async () => {
@@ -419,17 +427,20 @@ describe("lambda integration", () => {
       $fault = "client";
       functionArn = "arn:aws:lambda:us-east-1:123456789012:function:secret-fn";
     }
+    // AWS names the account, the role and the function in the message itself.
     const invoker = vi.fn(async () => {
-      throw new FakeSdkError("AccessDeniedException: secret internal detail");
+      throw new FakeSdkError("User: arn:aws:sts::123456789012:assumed-role/prod-api/i-0abc is not authorized to perform: lambda:InvokeFunction on resource: arn:aws:lambda:us-east-1:123456789012:function:secret-fn");
     });
     const serverCore = bootstrapLambdaServer({
       providerOptions: { invoker },
       pinPolicy: { pinnedFunctionName: "server-owned-function" },
     });
-    const handler = createLambdaRemoteHandler(serverCore);
+    const onError = vi.fn();
+    const handler = createLambdaRemoteHandler(serverCore, { onError });
 
     const response = await handler(new Request("https://example.test/lambda", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         command: "invoke",
         options: { functionName: "server-owned-function", payload: null, mode: "buffered" },
@@ -438,7 +449,7 @@ describe("lambda integration", () => {
     const raw = await response.text();
     const body = JSON.parse(raw);
 
-    // The normalized code/message still reach the browser (the provider wraps
+    // The normalized code still reaches the browser (the provider wraps
     // SDK errors as LAMBDA_PROVIDER_ERROR; the Core keeps that classification)...
     expect(body.ok).toBe(false);
     expect(body.error.code).toBe("LAMBDA_PROVIDER_ERROR");
@@ -447,6 +458,11 @@ describe("lambda integration", () => {
     expect(raw).not.toContain("$metadata");
     expect(raw).not.toContain("functionArn");
     expect(raw).not.toContain("secret-cf");
+    expect(raw).not.toContain("123456789012");
+    expect(raw).not.toContain("assumed-role");
+    // The server keeps the original.
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]![0]).toMatchObject({ code: "LAMBDA_PROVIDER_ERROR", cause: expect.any(FakeSdkError) });
     expect(raw).not.toContain("aws-internal-req");
   });
 
@@ -462,10 +478,12 @@ describe("lambda integration", () => {
       providerOptions: { invoker: vi.fn(), streamInvoker },
       pinPolicy: { pinnedFunctionName: "chat-stream" },
     });
-    const handler = createLambdaRemoteHandler(serverCore);
+    const onError = vi.fn();
+    const handler = createLambdaRemoteHandler(serverCore, { onError });
 
     const response = await handler(new Request("https://example.test/lambda", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         command: "invoke",
         options: { functionName: "chat-stream", payload: null, mode: "stream" },
@@ -482,6 +500,8 @@ describe("lambda integration", () => {
     expect(raw).not.toContain("$response");
     expect(raw).not.toContain("internal-stream-secret");
     expect(raw).not.toContain("aws-stream-req");
+    expect(raw).not.toContain("stream internal failure detail");
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 
   it("rejects concurrent requests when a shared remote Core is still active", async () => {
@@ -510,6 +530,7 @@ describe("lambda integration", () => {
     const handler = createLambdaRemoteHandler(serverCore);
     const makeRequest = () => new Request("https://example.test/lambda", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         command: "invoke",
         options: {
@@ -554,6 +575,7 @@ describe("lambda integration", () => {
       const handler = createLambdaRemoteHandler(serverCore, { sharedCoreTimeoutMs: 10 });
       const makeRequest = () => new Request("https://example.test/lambda", {
         method: "POST",
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({
           command: "invoke",
           options: {
@@ -585,15 +607,95 @@ describe("lambda integration", () => {
     }
   });
 
-  it("surfaces policy-denied attribute updates without throwing", () => {
+  it("reports an attribute the policy excludes at invoke(), without running anything", async () => {
     const invoke = document.createElement(integrationTagNames.lambdaInvoke) as LambdaInvoke;
+    const provider = { invoke: vi.fn() };
+    invoke.setProvider(provider);
     invoke.setPinPolicy({ allowedFunctionNames: ["safe-function"] });
 
     expect(() => invoke.setAttribute("function-name", "forbidden-function")).not.toThrow();
-    expect(invoke.functionName).toBe("");
+    expect(invoke.functionName).toBe("forbidden-function");
+    expect(invoke.error).toBeNull();
+
+    await invoke.invoke();
+
+    expect(provider.invoke).not.toHaveBeenCalled();
     expect(invoke.error).toMatchObject({
       code: "LAMBDA_POLICY_DENIED",
     });
+  });
+
+  it("does not run the previous function after the function-name attribute is removed", async () => {
+    const invoke = document.createElement(integrationTagNames.lambdaInvoke) as LambdaInvoke;
+    const provider = { invoke: vi.fn() };
+    invoke.setProvider(provider);
+    invoke.setAttribute("function-name", "delete-user");
+    invoke.removeAttribute("function-name");
+
+    await invoke.invoke();
+
+    expect(provider.invoke).not.toHaveBeenCalled();
+    expect(invoke.error).toMatchObject({ code: "LAMBDA_INPUT_ERROR" });
+  });
+
+  it("invokes a pinned server function without a functionName in the browser (README sample)", async () => {
+    const invoker = vi.fn(async (options) => ({
+      result: options.functionName, statusCode: 200, functionError: null, executedVersion: null, requestId: "req-pinned", logResult: null,
+    }));
+    const handler = createLambdaRemoteHandler(() => bootstrapLambdaServer({
+      providerOptions: { invoker },
+      pinPolicy: { pinnedFunctionName: "my-safe-function", pinnedQualifier: "live" },
+    }));
+    const invoke = document.createElement(integrationTagNames.lambdaInvoke) as LambdaInvoke;
+    vi.stubGlobal("fetch", vi.fn(async (input, init) => handler(new Request(String(input), init))));
+
+    try {
+      invoke.attachRemote("https://example.test/lambda");
+      invoke.payload = { name: "Ada" };
+      await invoke.invoke();
+      expect(invoke.error).toBeNull();
+      expect(invoke.result).toBe("my-safe-function");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears an orphaned child's projection and reports the missing parent once", async () => {
+    const invoke = document.createElement(integrationTagNames.lambdaInvoke) as LambdaInvoke;
+    const stream = document.createElement(integrationTagNames.lambdaStream) as LambdaStream;
+    invoke.setProvider({
+      invoke: vi.fn(),
+      invokeStream: vi.fn((_options, observer) => {
+        observer.onChunk({ chunk: "a", textDelta: "a", firstByteLatency: 1 });
+        return new Promise(() => {});
+      }),
+    });
+    invoke.setAttribute("function-name", "chat");
+    invoke.setAttribute("mode", "stream");
+    invoke.appendChild(stream);
+    document.body.appendChild(invoke);
+
+    try {
+      void invoke.invoke();
+      await Promise.resolve();
+      expect(stream.streaming).toBe(true);
+
+      const errors: unknown[] = [];
+      stream.addEventListener("lambda-stream:error", () => errors.push(stream.streamError?.code));
+      document.body.appendChild(stream);
+
+      expect([stream.streaming, stream.text, stream.chunks, stream.firstByteLatency]).toEqual([false, "", [], null]);
+      // One event, and the property already holds the error when it fires.
+      expect(errors).toEqual(["LAMBDA_PARENT_REQUIRED"]);
+
+      invoke.appendChild(stream);
+      expect(stream.streamError).toBeNull();
+      expect(stream.text).toBe("a");
+    } finally {
+      invoke.abort();
+      invoke.remove();
+      stream.remove();
+    }
   });
 
   it("projects streaming state from lambda-invoke to lambda-stream after bootstrap", async () => {
